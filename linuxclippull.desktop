@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=LinuxClipPull
+Comment=Native Linux video downloader and visual range trimmer powered by yt-dlp and FFmpeg
+Exec=LinuxClipPull
+Icon=linuxclippull
+Terminal=false
+Categories=AudioVideo;Video;Network;
+StartupWMClass=linuxclippull
