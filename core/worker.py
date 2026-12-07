@@ -239,8 +239,11 @@ class MetadataWorker(QThread):
             start_new_session=True,
         )
         try:
-            stdout, stderr = self._proc.communicate()
+            stdout, stderr = self._proc.communicate(timeout=60)
             returncode = self._proc.returncode
+        except subprocess.TimeoutExpired:
+            terminate_process_tree(self._proc)
+            return -1, "", "Timed out while fetching video metadata (60s)."
         finally:
             self._proc = None
         return returncode, stdout or "", stderr or ""

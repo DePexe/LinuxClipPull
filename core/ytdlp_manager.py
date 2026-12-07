@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import socket
 import stat
 import subprocess
 import threading
@@ -13,14 +14,28 @@ from pathlib import Path
 from typing import Callable, Optional
 
 import requests
+try:
+    import urllib3.util.connection as _urllib3_conn
+
+    # Avoid multi-minute TCP hangs on networks with broken IPv6 routing
+    _urllib3_conn.allowed_gai_family = lambda: socket.AF_INET
+except Exception:
+    pass
 
 YTDLP_DOWNLOAD_URL = (
     "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux"
 )
 YTDLP_BIN_DIR = Path.home() / ".local" / "share" / "clippull" / "bin"
 YTDLP_BIN_PATH = YTDLP_BIN_DIR / "yt-dlp"
+YTDLP_SOCKET_TIMEOUT = "15"
 
-PREVIEW_FORMAT_SELECTOR = "best[height<=480][ext=mp4]/best[height<=480]/best"
+PREVIEW_FORMAT_SELECTOR = (
+    "best[height<=480][ext=mp4][protocol^=http]/"
+    "best[height<=480][protocol^=http]/"
+    "bestvideo[height<=480][ext=mp4][protocol^=http]/"
+    "bestvideo[height<=480][protocol^=http]/"
+    "best[height<=480]/best/bestvideo[height<=480]/bestvideo"
+)
 
 BROWSER_CHOICES = ["None", "Firefox", "Chrome", "Brave", "Chromium"]
 MEDIA_MODES = ["Video + Audio", "Video Only", "Audio Only"]
@@ -233,7 +248,13 @@ class YtDlpManager:
 
     def build_update_command(self) -> list[str]:
         """Build the self-update command (<binary> -U)."""
-        return [str(self.binary_path), "-U"]
+        return [
+            str(self.binary_path),
+            "--force-ipv4",
+            "--socket-timeout",
+            YTDLP_SOCKET_TIMEOUT,
+            "-U",
+        ]
 
     def build_metadata_command(
         self,
@@ -244,6 +265,9 @@ class YtDlpManager:
         """Build the asynchronous metadata fetch command (yt-dlp -J --no-playlist)."""
         cmd = [
             str(self.binary_path),
+            "--force-ipv4",
+            "--socket-timeout",
+            YTDLP_SOCKET_TIMEOUT,
             "-J",
             "--no-playlist",
             "--no-colors",
@@ -268,6 +292,9 @@ class YtDlpManager:
 
         cmd = [
             str(self.binary_path),
+            "--force-ipv4",
+            "--socket-timeout",
+            YTDLP_SOCKET_TIMEOUT,
             "--no-playlist",
             "--newline",
             "--progress",
@@ -349,16 +376,17 @@ class YtDlpManager:
         top_acodec = metadata.get("acodec")
         top_proto = str(metadata.get("protocol", "")).lower()
 
+        formats = metadata.get("formats") or []
         if (
             isinstance(top_url, str)
             and top_url.startswith(("http://", "https://"))
             and top_vcodec != "none"
-            and top_proto not in ("mhtml", "none")
+            and top_proto in ("https", "http")
+            and (top_acodec not in (None, "none") or not formats)
         ):
             return top_url, dict(metadata.get("http_headers") or {})
 
-        formats = metadata.get("formats") or []
-        candidates: list[tuple[int, int, int, int, str, dict]] = []
+        candidates: list[tuple[int, int, int, int, int, str, dict]] = []
         for fmt in formats:
             url = fmt.get("url")
             if not isinstance(url, str) or not url.startswith(("http://", "https://")):

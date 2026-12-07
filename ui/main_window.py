@@ -5,10 +5,9 @@ from __future__ import annotations
 import os
 from typing import Optional
 
-from PySide6.QtCore import Qt, QTimer, QUrl
-from PySide6.QtGui import QCloseEvent, QColor, QIcon, QPainter, QPixmap
-from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
-from PySide6.QtMultimediaWidgets import QVideoWidget
+from PySide6.QtCore import QRect, Qt, QTimer, QUrl
+from PySide6.QtGui import QCloseEvent, QColor, QIcon, QImage, QPainter, QPixmap
+from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QVideoFrame, QVideoSink
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -48,6 +47,7 @@ from core.ytdlp_manager import (
     format_timecode,
     is_ffmpeg_available,
     parse_timecode,
+    sanitize_filename,
 )
 from ui.range_slider import RangeSlider
 from ui.theme import (
@@ -60,6 +60,51 @@ from ui.theme import (
 )
 
 
+class VideoPreviewWidget(QWidget):
+    """Renders QMediaPlayer frames via QVideoSink so video scales cleanly inside any layout."""
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._frame_image: Optional[QImage] = None
+        self._video_sink = QVideoSink(self)
+        self._video_sink.videoFrameChanged.connect(self._on_frame_changed)
+        self.setMinimumSize(0, 0)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
+
+    def video_sink(self) -> QVideoSink:
+        return self._video_sink
+
+    def clear_frame(self) -> None:
+        self._frame_image = None
+        self.update()
+
+    def _on_frame_changed(self, frame: QVideoFrame) -> None:
+        if not frame.isValid():
+            return
+        img = frame.toImage()
+        if not img.isNull():
+            self._frame_image = img
+            self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        painter.fillRect(self.rect(), QColor(BG_WINDOW))
+
+        if self._frame_image is not None and not self._frame_image.isNull():
+            target = self._frame_image.size().scaled(
+                self.size(), Qt.KeepAspectRatio
+            )
+            x = (self.width() - target.width()) // 2
+            y = (self.height() - target.height()) // 2
+            painter.drawImage(
+                QRect(x, y, target.width(), target.height()),
+                self._frame_image,
+            )
+
+        painter.end()
+
+
 class ThumbnailPreviewWidget(QWidget):
     """Displays a scaled video thumbnail with a subtle fallback status banner."""
 
@@ -69,7 +114,8 @@ class ThumbnailPreviewWidget(QWidget):
         self._notice_text = (
             "Thumbnail Preview (direct stream unavailable) — timeline trimming active"
         )
-        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.setMinimumSize(0, 0)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
 
     def set_thumbnail_bytes(self, data: bytes) -> None:
         pix = QPixmap()
@@ -267,6 +313,7 @@ class MainWindow(QMainWindow):
         self._saved_video_format: str = "MP4"
         self._saved_audio_format: str = "MP3"
         self._ytdlp_version: str = ""
+        self._thumbnail_bytes: bytes = b""
 
         # Throttled seek timer for smooth scrubbing without flooding QtMultimedia
         self._seek_timer = QTimer(self)
@@ -277,7 +324,7 @@ class MainWindow(QMainWindow):
         # Fallback timer if direct stream stalls while loading
         self._preview_timeout_timer = QTimer(self)
         self._preview_timeout_timer.setSingleShot(True)
-        self._preview_timeout_timer.setInterval(12000)
+        self._preview_timeout_timer.setInterval(20000)
         self._preview_timeout_timer.timeout.connect(self._on_preview_timeout)
 
         # Native QtMultimedia player (Wayland-native via QVideoWidget)
@@ -391,12 +438,14 @@ class MainWindow(QMainWindow):
         stage_frame.setStyleSheet(
             f"QFrame {{ background-color: {BG_WINDOW}; border: 1px solid {BORDER_INPUT}; border-radius: 4px; }}"
         )
-        stage_frame.setMinimumHeight(230)
+        stage_frame.setMinimumHeight(54)
         stage_frame.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         stage_layout = QVBoxLayout(stage_frame)
         stage_layout.setContentsMargins(1, 1, 1, 1)
 
         self._preview_stack = QStackedWidget(stage_frame)
+        self._preview_stack.setMinimumSize(0, 0)
+        self._preview_stack.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
 
         self._placeholder_label = QLabel(
             "Enter a video URL above and click Load to preview and trim.",
@@ -407,10 +456,11 @@ class MainWindow(QMainWindow):
         self._placeholder_label.setStyleSheet(
             f"background-color: {BG_WINDOW}; color: #757575;"
         )
+        self._placeholder_label.setMinimumSize(0, 0)
+        self._placeholder_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
 
-        self._video_widget = QVideoWidget(self._preview_stack)
-        self._video_widget.setStyleSheet(f"background-color: {BG_WINDOW};")
-        self._player.setVideoOutput(self._video_widget)
+        self._video_widget = VideoPreviewWidget(self._preview_stack)
+        self._player.setVideoSink(self._video_widget.video_sink())
 
         self._thumbnail_widget = ThumbnailPreviewWidget(self._preview_stack)
 
@@ -643,6 +693,15 @@ class MainWindow(QMainWindow):
         )
         action_row.addWidget(self._cancel_btn)
 
+        self._thumb_btn = QPushButton("Save Thumb", self._progress_card)
+        self._thumb_btn.setCursor(Qt.PointingHandCursor)
+        self._thumb_btn.setEnabled(False)
+        self._thumb_btn.setMinimumWidth(94)
+        self._thumb_btn.setToolTip(
+            "Save only the loaded video thumbnail to the destination folder"
+        )
+        action_row.addWidget(self._thumb_btn)
+
         self._download_btn = QPushButton("Download", self._progress_card)
         self._download_btn.setProperty("primary", True)
         self._download_btn.setCursor(Qt.PointingHandCursor)
@@ -692,6 +751,7 @@ class MainWindow(QMainWindow):
         self._browse_btn.clicked.connect(self._on_browse_folder)
 
         # Execution actions
+        self._thumb_btn.clicked.connect(self._on_save_thumbnail_clicked)
         self._download_btn.clicked.connect(self._on_download_clicked)
         self._cancel_btn.clicked.connect(self._on_cancel_clicked)
 
@@ -815,6 +875,8 @@ class MainWindow(QMainWindow):
             self._metadata_worker.wait(2500)
 
         self._stop_preview_player()
+        self._thumbnail_bytes = b""
+        self._thumb_btn.setEnabled(False)
         self._thumbnail_widget.clear_thumbnail()
         self._preview_stack.setCurrentIndex(0)
         self._placeholder_label.setText("Loading video metadata and preview stream...")
@@ -894,7 +956,10 @@ class MainWindow(QMainWindow):
             self._activate_thumbnail_fallback(reason)
 
     def _on_thumbnail_ready(self, data: bytes) -> None:
+        self._thumbnail_bytes = data
         self._thumbnail_widget.set_thumbnail_bytes(data)
+        busy = self._download_worker is not None and self._download_worker.isRunning()
+        self._thumb_btn.setEnabled(bool(data) and not busy)
 
     def _on_metadata_failed(self, error_msg: str) -> None:
         self._progress_bar.setRange(0, 100)
@@ -932,6 +997,7 @@ class MainWindow(QMainWindow):
         self._preview_loaded_once = False
         self._player.stop()
         self._player.setSource(QUrl())
+        self._video_widget.clear_frame()
         self._play_btn.setText("Play")
 
     def _activate_thumbnail_fallback(self, reason: str) -> None:
@@ -939,6 +1005,7 @@ class MainWindow(QMainWindow):
         self._preview_live = False
         self._player.stop()
         self._player.setSource(QUrl())
+        self._video_widget.clear_frame()
         self._play_btn.setText("Play")
         self._play_btn.setEnabled(False)
         self._loop_btn.setEnabled(False)
@@ -1199,6 +1266,7 @@ class MainWindow(QMainWindow):
 
     def _set_download_busy(self, busy: bool) -> None:
         self._download_btn.setEnabled(not busy)
+        self._thumb_btn.setEnabled(not busy and bool(self._thumbnail_bytes))
         self._load_btn.setEnabled(not busy)
         self._update_btn.setEnabled(not busy)
         self._cancel_btn.setEnabled(busy)
@@ -1211,6 +1279,67 @@ class MainWindow(QMainWindow):
         self._filename_input.setEnabled(not busy)
         self._cookies_combo.setEnabled(not busy)
         self._set_progress_card_active(busy)
+
+    def _on_save_thumbnail_clicked(self) -> None:
+        if not self._thumbnail_bytes:
+            QMessageBox.information(
+                self,
+                "No Thumbnail Available",
+                "Load a video URL first so the thumbnail can be fetched.",
+            )
+            return
+
+        output_dir = self._dest_input.text().strip() or default_output_directory()
+        if not os.path.isdir(output_dir):
+            try:
+                os.makedirs(output_dir, exist_ok=True)
+            except OSError as exc:
+                QMessageBox.warning(
+                    self,
+                    "Invalid Destination Folder",
+                    f"Cannot create output directory:\n{output_dir}\n\n{exc}",
+                )
+                return
+
+        safe_stem = sanitize_filename(
+            self._filename_input.text().strip() or "clippull_video"
+        )
+        raw = self._thumbnail_bytes
+        try:
+            if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+                dest_path = os.path.join(output_dir, f"{safe_stem}_thumbnail.png")
+                with open(dest_path, "wb") as handle:
+                    handle.write(raw)
+            elif raw.startswith(b"\xff\xd8\xff"):
+                dest_path = os.path.join(output_dir, f"{safe_stem}_thumbnail.jpg")
+                with open(dest_path, "wb") as handle:
+                    handle.write(raw)
+            else:
+                img = QImage()
+                if img.loadFromData(raw):
+                    dest_path = os.path.join(output_dir, f"{safe_stem}_thumbnail.png")
+                    if not img.save(dest_path, "PNG"):
+                        raise OSError("Qt failed to encode thumbnail as PNG.")
+                else:
+                    dest_path = os.path.join(output_dir, f"{safe_stem}_thumbnail.jpg")
+                    with open(dest_path, "wb") as handle:
+                        handle.write(raw)
+        except OSError as exc:
+            self._log_section.append_line(f"[Error] Failed to save thumbnail: {exc}")
+            QMessageBox.critical(
+                self,
+                "Save Thumbnail Failed",
+                f"Could not save thumbnail image:\n\n{exc}",
+            )
+            return
+
+        self._status_label.setText("Thumbnail saved")
+        self._log_section.append_line(f"[ClipPull] Thumbnail saved to: {dest_path}")
+        QMessageBox.information(
+            self,
+            "Thumbnail Saved",
+            f"Thumbnail was saved successfully:\n\n{dest_path}",
+        )
 
     def _on_download_clicked(self) -> None:
         if self._download_worker is not None and self._download_worker.isRunning():
