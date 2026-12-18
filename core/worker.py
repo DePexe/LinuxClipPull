@@ -14,11 +14,13 @@ from typing import Optional
 import requests
 from PySide6.QtCore import QThread, Signal
 
+from core.thumbnailer import generate_video_thumbnail
 from core.ytdlp_manager import (
     DownloadOptions,
     YtDlpManager,
     parse_timecode,
     sanitize_filename,
+    strip_matching_extension,
 )
 
 # Regex patterns for yt-dlp and ffmpeg output parsing
@@ -31,7 +33,7 @@ _RE_YTDLP_PROGRESS = re.compile(
 _RE_FFMPEG_TIME = re.compile(r"time=(?P<tc>\d{2}:\d{2}:\d{2}(?:\.\d+)?)")
 _RE_FFMPEG_SPEED = re.compile(r"speed=\s*(?P<speed>\S+)")
 _RE_DESTINATION = re.compile(
-    r"(?:\[download\] Destination:|\[Merger\] Merging formats into|\[ExtractAudio\] Destination:|\[VideoRemuxer\] Remuxing video from .*? to)\s+\"?(?P<path>.+?)\"?$"
+    r"(?:\[download\] Destination:|\[Merger\] Merging formats into|\[ExtractAudio\] Destination:|\[VideoRemuxer\] Remuxing video from .*? to|\[VideoConvertor\] Converting video from .*? to)\s+\"?(?P<path>.+?)\"?$"
 )
 
 
@@ -511,7 +513,27 @@ class DownloadWorker(QThread):
             self.failed.emit(err)
             return
 
+        output_file = last_destination
+        if not output_file or not os.path.isfile(output_file):
+            fmt = self._options.output_format.lower()
+            safe_stem = sanitize_filename(
+                strip_matching_extension(self._options.output_filename, fmt)
+            )
+            candidate = os.path.join(self._options.output_dir, f"{safe_stem}.{fmt}")
+            if os.path.isfile(candidate):
+                output_file = candidate
+
+        if (
+            self._options.media_mode != "Audio Only"
+            and output_file
+            and os.path.isfile(output_file)
+        ):
+            self.progress_updated.emit(99.8, "", "", "Generating thumbnail preview...")
+            thumb_path = generate_video_thumbnail(output_file)
+            if thumb_path:
+                self.log_line.emit(f"[ClipPull] Generated file manager thumbnail: {thumb_path}")
+
         self.progress_updated.emit(100.0, "", "", "Completed")
-        summary = last_destination if last_destination else self._options.output_dir
+        summary = output_file if output_file else self._options.output_dir
         self.log_line.emit(f"[ClipPull] Finished successfully: {summary}")
         self.finished_ok.emit(summary)
