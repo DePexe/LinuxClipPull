@@ -256,6 +256,69 @@ class YtDlpManager:
             "-U",
         ]
 
+    def _format_cookies_browser_arg(self, cookies_browser: str) -> str:
+        """Format --cookies-from-browser value, handling COSMIC/unknown DEs on Linux."""
+        raw = cookies_browser.strip().lower()
+        if not raw or raw == "none" or "+" in raw:
+            return raw
+
+        chromium_browsers = {"brave", "chrome", "chromium", "edge", "opera", "vivaldi"}
+        base_browser = raw.split(":", 1)[0]
+        if base_browser not in chromium_browsers:
+            return raw
+
+        # yt-dlp only auto-selects gnomekeyring/kwallet for a fixed list of desktops
+        # and falls back to BASICTEXT on desktops like Pop!_OS COSMIC, failing v11 cookies.
+        known_desktops = {
+            "GNOME",
+            "KDE",
+            "XFCE",
+            "CINNAMON",
+            "X-CINNAMON",
+            "MATE",
+            "LXDE",
+            "UNITY",
+            "PANTHEON",
+        }
+        xdg_desktop = os.environ.get("XDG_CURRENT_DESKTOP", "").upper()
+        desktop_tokens = {tok.strip() for tok in xdg_desktop.split(":") if tok.strip()}
+        if not (desktop_tokens & known_desktops):
+            runtime_dir = os.environ.get("XDG_RUNTIME_DIR", "")
+            has_gnome_keyring = (
+                bool(runtime_dir) and (Path(runtime_dir) / "keyring").exists()
+            ) or shutil.which("gnome-keyring-daemon") is not None
+            if has_gnome_keyring:
+                if ":" in raw:
+                    browser_part, rest = raw.split(":", 1)
+                    return f"{browser_part}+gnomekeyring:{rest}"
+                return f"{raw}+gnomekeyring"
+
+        return raw
+
+    def _build_js_runtime_args(self) -> list[str]:
+        """Return --js-runtimes args if a supported JS runtime (e.g. deno) is available."""
+        deno_candidates = [
+            self.binary_path.parent / "deno",
+            Path.home() / ".deno" / "bin" / "deno",
+            Path.home() / ".local" / "bin" / "deno",
+        ]
+        for candidate in deno_candidates:
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return ["--js-runtimes", f"deno:{candidate}"]
+
+        for runtime, exe_names in (
+            ("deno", ("deno",)),
+            ("node", ("node", "nodejs")),
+            ("bun", ("bun",)),
+            ("quickjs", ("qjs", "quickjs")),
+        ):
+            for exe in exe_names:
+                found = shutil.which(exe)
+                if found:
+                    return ["--js-runtimes", f"{runtime}:{found}"]
+
+        return []
+
     def build_metadata_command(
         self,
         url: str,
@@ -272,10 +335,16 @@ class YtDlpManager:
             "--no-playlist",
             "--no-colors",
         ]
+        cmd.extend(self._build_js_runtime_args())
         if include_preview_format:
             cmd.extend(["-f", PREVIEW_FORMAT_SELECTOR])
         if cookies_browser and cookies_browser != "None":
-            cmd.extend(["--cookies-from-browser", cookies_browser.lower()])
+            cmd.extend(
+                [
+                    "--cookies-from-browser",
+                    self._format_cookies_browser_arg(cookies_browser),
+                ]
+            )
         cmd.extend(["--", url])
         return cmd
 
@@ -300,9 +369,15 @@ class YtDlpManager:
             "--progress",
             "--no-colors",
         ]
+        cmd.extend(self._build_js_runtime_args())
 
         if opts.cookies_browser and opts.cookies_browser != "None":
-            cmd.extend(["--cookies-from-browser", opts.cookies_browser.lower()])
+            cmd.extend(
+                [
+                    "--cookies-from-browser",
+                    self._format_cookies_browser_arg(opts.cookies_browser),
+                ]
+            )
 
         if opts.is_trimmed():
             start_tc = format_timecode(opts.in_ms)
